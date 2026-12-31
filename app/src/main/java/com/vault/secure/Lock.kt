@@ -130,7 +130,7 @@ class LockActivity : FragmentActivity() {
             MaterialTheme(darkColorScheme()) {
                 Surface(Modifier.fillMaxSize()) {
                     PinPad("التطبيق مقفل", { finger(this, ok) }) { pin ->
-                        when (Pin.match(this, pin)) { "real" -> { ok(); null }; "wait" -> "انتظر 30 ثانية"; else -> "رمز خاطئ" }
+                        when (Pin.match(this, pin)) { "real" -> { ok(); null }; "wait" -> "انتظر 30 ثانية"; else -> { intruder(this); "رمز خاطئ" } }
                     }
                 }
             }

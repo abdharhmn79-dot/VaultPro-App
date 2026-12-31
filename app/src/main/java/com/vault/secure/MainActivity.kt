@@ -1,9 +1,13 @@
 package com.vault.secure
 
+import android.Manifest
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import androidx.activity.result.IntentSenderRequest
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.provider.DocumentsContract
 import androidx.compose.foundation.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.ui.graphics.Color
@@ -47,12 +51,21 @@ class MainActivity : FragmentActivity() {
     private var mode by mutableStateOf<String?>(null) // null مقفل، real أو decoy
     private var setup by mutableStateOf(false)
     private var picking = false
+    private var pending by mutableStateOf(listOf<Uri>())
+
+    @Suppress("DEPRECATION")
+    private fun shared(i: Intent): List<Uri> = when (i.action) {
+        Intent.ACTION_SEND -> listOfNotNull(i.getParcelableExtra(Intent.EXTRA_STREAM))
+        Intent.ACTION_SEND_MULTIPLE -> i.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+        else -> emptyList()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         cacheDir.listFiles()?.forEach { it.delete() }
         setup = !Pin.has(this)
+        if (savedInstanceState == null) pending = shared(intent)
         setContent {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                 MaterialTheme(colors) { Surface(Modifier.fillMaxSize()) { Box(Modifier.safeDrawingPadding()) { Root() } } }
@@ -78,7 +91,7 @@ class MainActivity : FragmentActivity() {
             val print = { finger(this) { open("real") } }
             LaunchedEffect(Unit) { print() }
             PinPad("أدخل الرمز", print) { pin ->
-                when (val k = Pin.match(this, pin)) { "wait" -> "انتظر 30 ثانية"; "no" -> "رمز خاطئ"; else -> { open(k); null } }
+                when (val k = Pin.match(this, pin)) { "wait" -> "انتظر 30 ثانية"; "no" -> { intruder(this); "رمز خاطئ" }; else -> { open(k); null } }
             }
             return
         }
@@ -101,29 +114,48 @@ class MainActivity : FragmentActivity() {
         var viewing by remember { mutableStateOf<File?>(null) }
         var confirm by remember { mutableStateOf(false) }
 
-        fun work(block: () -> String) {
+        fun work(after: () -> Unit = {}, block: () -> String) {
             busy = true
             lifecycleScope.launch {
                 val msg = withContext(Dispatchers.IO) { runCatching(block).getOrElse { "فشلت العملية: ${it.message}" } }
-                list = Vault.files(this@MainActivity); busy = false; toast(msg)
+                list = Vault.files(this@MainActivity); busy = false; toast(msg); after()
+            }
+        }
+        val deleteAsk = rememberLauncherForActivityResult(StartIntentSenderForResult()) { picking = false }
+        fun hide(uris: List<Uri>) {
+            val left = mutableListOf<Uri>()
+            work(after = {
+                val media = left.mapNotNull(Vault::mediaUri)
+                if (Build.VERSION.SDK_INT >= 30 && media.isNotEmpty()) runCatching {
+                    picking = true
+                    deleteAsk.launch(IntentSenderRequest.Builder(MediaStore.createDeleteRequest(contentResolver, media).intentSender).build())
+                }.onFailure { picking = false }
+            }) {
+                var failed = 0
+                uris.forEach { u -> runCatching { if (!Vault.add(this, u)) left.add(u) }.onFailure { failed++ } }
+                "أُضيف ${uris.size - failed}" + (if (left.isNotEmpty()) "، وافق على حذف الأصل أو احذفه يدوياً" else "") +
+                    (if (failed > 0) "، وفشل $failed" else "")
             }
         }
         val add = rememberLauncherForActivityResult(OpenMultipleDocuments()) { uris ->
             picking = false
-            if (uris.isNotEmpty()) work {
-                var kept = 0; var failed = 0
-                uris.forEach { u -> runCatching { if (!Vault.add(this, u)) kept++ }.onFailure { failed++ } }
-                "أُضيف ${uris.size - failed}" + (if (kept > 0) "، احذف $kept من الأصل يدوياً" else "") +
-                    (if (failed > 0) "، وفشل $failed" else "")
-            }
+            if (uris.isNotEmpty()) hide(uris)
         }
-        val export = rememberLauncherForActivityResult(OpenDocumentTree()) { tree ->
-            picking = false
-            val chosen = selected.toList()
-            if (tree != null) work {
-                val dir = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-                chosen.forEach { Vault.export(this, it, DocumentsContract.createDocument(contentResolver, dir, mime(it), Vault.name(it))!!) }
-                "صُدّر ${chosen.size}"
+        val needed = if (Build.VERSION.SDK_INT >= 33) listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+            else listOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        var ready by remember { mutableStateOf(needed.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) }
+        val ask = rememberLauncherForActivityResult(RequestMultiplePermissions()) { picking = false; ready = true }
+        LaunchedEffect(Unit) {
+            if (!ready) { picking = true; ask.launch((needed + "com.android.permission.GET_INSTALLED_APPS").toTypedArray()) }
+        }
+        LaunchedEffect(ready, pending) {
+            if (ready && pending.isNotEmpty()) { val uris = pending; pending = emptyList(); hide(uris) }
+        }
+        fun restore(toDownloads: Boolean) {
+            val chosen = selected.toList(); selected = emptySet()
+            work {
+                val n = chosen.count { runCatching { Vault.restore(this, it, toDownloads) }.isSuccess }
+                "استُعيد $n من ${chosen.size}"
             }
         }
 
@@ -149,11 +181,16 @@ class MainActivity : FragmentActivity() {
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (selected.isEmpty()) Button({ picking = true; add.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth(), !busy) { Text("＋ إخفاء ملفات") }
-            else Row {
-                TextButton({ selected = shown.toSet() }) { Text("تحديد الكل") }
-                TextButton({ picking = true; export.launch(null) }, enabled = !busy) { Text("تصدير (${selected.size})") }
-                TextButton({ confirm = true }, enabled = !busy) { Text("حذف") }
-                TextButton({ selected = emptySet() }) { Text("إلغاء") }
+            else {
+                Row {
+                    Button({ restore(false) }, enabled = !busy) { Text("استعادة للأصل (${selected.size})") }
+                    TextButton({ restore(true) }, enabled = !busy) { Text("إلى التنزيلات") }
+                }
+                Row {
+                    TextButton({ selected = shown.toSet() }) { Text("تحديد الكل") }
+                    TextButton({ confirm = true }, enabled = !busy) { Text("حذف") }
+                    TextButton({ selected = emptySet() }) { Text("إلغاء") }
+                }
             }
             LazyVerticalGrid(GridCells.Fixed(3)) {
                 items(shown, key = { it.name }) { f ->
@@ -213,20 +250,28 @@ class MainActivity : FragmentActivity() {
         val prefs = remember { getSharedPreferences("lock", MODE_PRIVATE) }
         var locked by remember { mutableStateOf(prefs.getStringSet("apps", emptySet())!!.toSet()) }
         var query by remember { mutableStateOf("") }
-        val apps by produceState(emptyList<App>()) {
+        val apps by produceState<List<App>?>(null) {
             value = withContext(Dispatchers.IO) {
-                packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
-                    .distinctBy { it.activityInfo.packageName }.filter { it.activityInfo.packageName != packageName }
-                    .map { App(it.loadLabel(packageManager).toString(), it.activityInfo.packageName,
-                        it.loadIcon(packageManager).toBitmap(96, 96).asImageBitmap()) }
+                packageManager.getInstalledApplications(0)
+                    .filter { it.packageName != packageName && packageManager.getLaunchIntentForPackage(it.packageName) != null }
+                    .mapNotNull { i -> runCatching {
+                        App(i.loadLabel(packageManager).toString(), i.packageName, i.loadIcon(packageManager).toBitmap(96, 96).asImageBitmap())
+                    }.getOrNull() }
                     .sortedWith(compareBy({ it.pkg !in locked }, { it.name }))
             }
         }
+        val service = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+            ?.contains("$packageName/") == true
+        val overlay = Settings.canDrawOverlays(this)
         Column(Modifier.padding(12.dp)) {
-            Button({ startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }, Modifier.fillMaxWidth()) { Text("تفعيل خدمة القفل") }
+            Button({ startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }, Modifier.fillMaxWidth()) { Text((if (service) "✅" else "❌") + " خدمة القفل (إمكانية الوصول)") }
+            Button({ startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) },
+                Modifier.fillMaxWidth()) { Text((if (overlay) "✅" else "❌") + " الظهور فوق التطبيقات") }
+            if (apps == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            else if (apps!!.isEmpty()) Text("لم يسمح النظام بقراءة التطبيقات. فعّل إذن قائمة التطبيقات من معلومات التطبيق.")
             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), placeholder = { Text("بحث · المقفل: ${locked.size}") }, singleLine = true)
             LazyColumn {
-                items(apps.filter { it.name.contains(query, true) }, key = { it.pkg }) { app ->
+                items(apps.orEmpty().filter { it.name.contains(query, true) }, key = { it.pkg }) { app ->
                     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Image(app.icon, null, Modifier.size(40.dp))
                         Text(app.name, Modifier.weight(1f).padding(horizontal = 12.dp))
@@ -245,6 +290,11 @@ class MainActivity : FragmentActivity() {
         val calc = ComponentName(this, "$packageName.IconCalc")
         val normal = ComponentName(this, "$packageName.IconVault")
         var disguised by remember { mutableStateOf(packageManager.getComponentEnabledSetting(calc) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) }
+        val opt = remember { getSharedPreferences("opt", MODE_PRIVATE) }
+        var selfie by remember { mutableStateOf(opt.getBoolean("selfie", false)) }
+        val camera = rememberLauncherForActivityResult(RequestPermission()) { ok ->
+            picking = false; selfie = ok; opt.edit().putBoolean("selfie", ok).apply()
+        }
         if (decoy) {
             NewPin("رمز الخزنة الوهمية") {
                 if (Pin.check(this, "real", it)) toast("اختر رمزاً مختلفاً عن الأساسي") else { Pin.set(this, "decoy", it); toast("تم") }
@@ -255,6 +305,13 @@ class MainActivity : FragmentActivity() {
         Column(Modifier.padding(16.dp), Arrangement.spacedBy(12.dp)) {
             Button({ setup = true }, Modifier.fillMaxWidth()) { Text("تغيير الرمز") }
             Button({ decoy = true }, Modifier.fillMaxWidth()) { Text("رمز الخزنة الوهمية") }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("تصوير من يحاول التخمين", Modifier.weight(1f))
+                Switch(selfie, { on ->
+                    if (on) { picking = true; camera.launch(Manifest.permission.CAMERA) }
+                    else { selfie = false; opt.edit().putBoolean("selfie", false).apply() }
+                })
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("تمويه الأيقونة على شكل حاسبة", Modifier.weight(1f))
                 Switch(disguised, { on ->

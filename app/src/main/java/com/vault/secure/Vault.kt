@@ -1,6 +1,10 @@
 package com.vault.secure
 
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import android.graphics.*
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -81,6 +85,7 @@ object Vault {
             check(read(c, tmp).use { it.hash() }.contentEquals(original))
             check(tmp.renameTo(out))
             runCatching { saveThumb(c, uri, out) }
+            origin(c, uri)?.let { c.getSharedPreferences("origin", 0).edit().putString(out.name, it).apply() }
         } finally { tmp.delete() }
         return runCatching { DocumentsContract.deleteDocument(cr, uri) }.getOrDefault(false)
     }
@@ -108,7 +113,60 @@ object Vault {
 
     fun delete(c: Context, f: File) { f.delete(); thumbFile(c, f).delete() }
 
-    fun export(c: Context, f: File, uri: Uri) {
-        read(c, f).use { i -> c.contentResolver.openOutputStream(uri)!!.use { i.copyTo(it) } }
+    fun mediaUri(uri: Uri): Uri? = runCatching {
+        val (type, id) = when (uri.authority) {
+            "com.android.providers.media.documents" -> DocumentsContract.getDocumentId(uri).split(':').let { it[0] to it[1] }
+            MediaStore.AUTHORITY -> (if ("video" in uri.pathSegments) "video" else if ("images" in uri.pathSegments) "image" else "") to uri.lastPathSegment!!
+            else -> return null
+        }
+        val base = when (type) { "image" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI; "video" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI; else -> return null }
+        ContentUris.withAppendedId(base, id.toLong())
+    }.getOrNull()
+
+    /** مجلد الملف الأصلي، مثل DCIM/Camera/ */
+    private fun origin(c: Context, uri: Uri): String? = runCatching {
+        if (uri.authority == "com.android.externalstorage.documents") {
+            val id = DocumentsContract.getDocumentId(uri)
+            id.substringAfter(':').substringBeforeLast('/', "").takeIf { id.startsWith("primary:") && it.isNotEmpty() }?.plus("/")
+        } else c.contentResolver.query(mediaUri(uri) ?: uri, arrayOf(MediaStore.MediaColumns.RELATIVE_PATH), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+    }.getOrNull()
+
+    fun restore(c: Context, f: File, toDownloads: Boolean) {
+        val down = "Download/Vault/"
+        val saved = c.getSharedPreferences("origin", 0).getString(f.name, null)
+        val target = if (toDownloads || saved == null) down else saved
+        runCatching { write(c, f, target) }.getOrElse { write(c, f, down) }
+        delete(c, f) // لا نصل هنا إلا بعد نجاح الكتابة
+    }
+
+    private fun write(c: Context, f: File, path: String) {
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: "application/octet-stream"
+        val collection = when {
+            path.startsWith("Download/") -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            mime.startsWith("image") -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            mime.startsWith("video") -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            else -> MediaStore.Files.getContentUri("external")
+        }
+        val cr = c.contentResolver
+        val uri = cr.insert(collection, ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name(f)); put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, path); put(MediaStore.MediaColumns.IS_PENDING, 1)
+        })!!
+        try {
+            read(c, f).use { i -> cr.openOutputStream(uri)!!.use { i.copyTo(it) } }
+            cr.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+        } catch (e: Exception) { cr.delete(uri, null, null); throw e }
+    }
+
+    /** صورة المتسلل تُحفظ مشفرة في الخزنة الحقيقية دائماً */
+    fun saveIntruder(c: Context, jpeg: ByteArray) {
+        val f = File(File(c.filesDir, "vault").apply { mkdirs() }, "${System.currentTimeMillis()}_intruder_${System.currentTimeMillis()}.jpg")
+        val iv = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        f.writeBytes(iv + cipher(c, Cipher.ENCRYPT_MODE, iv).doFinal(jpeg))
+        val small = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply { inSampleSize = 8 })
+        val bytes = ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, 80, it) }.toByteArray()
+        val tiv = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        thumbFile(c, f).apply { parentFile!!.mkdirs(); writeBytes(tiv + cipher(c, Cipher.ENCRYPT_MODE, tiv).doFinal(bytes)) }
     }
 }

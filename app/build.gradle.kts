@@ -6,7 +6,7 @@ plugins {
 android {
     namespace = "com.vault.secure"
     compileSdk = 35
-    defaultConfig { applicationId = "com.vault.secure"; minSdk = 29; targetSdk = 35; versionCode = 3; versionName = "3.0" }
+    defaultConfig { applicationId = "com.vault.secure"; minSdk = 29; targetSdk = 35; versionCode = 4; versionName = "4.0" }
     // مفتاح ثابت حتى تُثبَّت التحديثات فوق النسخة القديمة دون حذف بياناتها
     signingConfigs { getByName("debug") {
         storeFile = rootProject.file("vault.p12"); storeType = "pkcs12"

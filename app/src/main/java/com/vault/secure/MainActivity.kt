@@ -1,10 +1,10 @@
 package com.vault.secure
 
 import android.Manifest
+import android.os.Environment
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import androidx.activity.result.IntentSenderRequest
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -121,43 +121,46 @@ class MainActivity : FragmentActivity() {
                 list = Vault.files(this@MainActivity); busy = false; toast(msg); after()
             }
         }
-        val deleteAsk = rememberLauncherForActivityResult(StartIntentSenderForResult()) { picking = false }
-        fun hide(uris: List<Uri>) {
-            val left = mutableListOf<Uri>()
-            work(after = {
-                val media = left.mapNotNull(Vault::mediaUri)
-                if (Build.VERSION.SDK_INT >= 30 && media.isNotEmpty()) runCatching {
-                    picking = true
-                    deleteAsk.launch(IntentSenderRequest.Builder(MediaStore.createDeleteRequest(contentResolver, media).intentSender).build())
-                }.onFailure { picking = false }
-            }) {
-                var failed = 0
-                uris.forEach { u -> runCatching { if (!Vault.add(this, u)) left.add(u) }.onFailure { failed++ } }
-                "أُضيف ${uris.size - failed}" + (if (left.isNotEmpty()) "، وافق على حذف الأصل أو احذفه يدوياً" else "") +
-                    (if (failed > 0) "، وفشل $failed" else "")
+        var gallery by remember { mutableStateOf(false) }
+        // تُقرأ من جديد بعد العودة من الإعدادات لأن التطبيق يطلب الرمز مجدداً
+        val access = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+            else checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        var granted by remember { mutableStateOf(access) }
+        val ask = rememberLauncherForActivityResult(RequestMultiplePermissions()) { r ->
+            picking = false; granted = r[Manifest.permission.WRITE_EXTERNAL_STORAGE] == true
+        }
+        if (!granted) {
+            Column(Modifier.fillMaxSize().padding(24.dp), Arrangement.Center, Alignment.CenterHorizontally) {
+                Text("📂", fontSize = 56.sp)
+                Text("لإعادة كل ملف إلى مجلده الأصلي، امنح التطبيق صلاحية الوصول إلى كل الملفات ثم ارجع وأدخل الرمز.")
+                Button({
+                    if (Build.VERSION.SDK_INT >= 30) startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+                    else { picking = true; ask.launch(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE)) }
+                }) { Text("منح الصلاحية") }
             }
+            return
+        }
+        fun hide(uris: List<Uri>) = work {
+            var left = 0; var failed = 0
+            uris.forEach { u -> runCatching { if (!Vault.add(this, u)) left++ }.onFailure { failed++ } }
+            "أُضيف ${uris.size - failed}" + (if (left > 0) "، تعذّر حذف $left من الأصل" else "") + (if (failed > 0) "، وفشل $failed" else "")
         }
         val add = rememberLauncherForActivityResult(OpenMultipleDocuments()) { uris ->
             picking = false
             if (uris.isNotEmpty()) hide(uris)
         }
-        val needed = if (Build.VERSION.SDK_INT >= 33) listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
-            else listOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-        var ready by remember { mutableStateOf(needed.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) }
-        val ask = rememberLauncherForActivityResult(RequestMultiplePermissions()) { picking = false; ready = true }
-        LaunchedEffect(Unit) {
-            if (!ready) { picking = true; ask.launch((needed + "com.android.permission.GET_INSTALLED_APPS").toTypedArray()) }
-        }
-        LaunchedEffect(ready, pending) {
-            if (ready && pending.isNotEmpty()) { val uris = pending; pending = emptyList(); hide(uris) }
+        LaunchedEffect(pending) {
+            if (pending.isNotEmpty()) { val uris = pending; pending = emptyList(); hide(uris) }
         }
         fun restore(toDownloads: Boolean) {
             val chosen = selected.toList(); selected = emptySet()
             work {
-                val n = chosen.count { runCatching { Vault.restore(this, it, toDownloads) }.isSuccess }
-                "استُعيد $n من ${chosen.size}"
+                var back = 0; var down = 0; var failed = 0
+                chosen.forEach { f -> runCatching { if (Vault.restore(this, f, toDownloads)) back++ else down++ }.onFailure { failed++ } }
+                "للمكان الأصلي: $back، للتنزيلات: $down" + (if (failed > 0) "، فشل: $failed" else "")
             }
         }
+        if (gallery) { DevicePicker { gallery = false; if (it.isNotEmpty()) hide(it) }; return }
 
         val v = viewing
         if (v != null) { Viewer(v) { viewing = null }; return }
@@ -173,6 +176,15 @@ class MainActivity : FragmentActivity() {
             (kind == "" || kind == t || (kind == "other" && t != "image" && t != "video")) && Vault.name(f).contains(query, true)
         }
         Column(Modifier.padding(8.dp)) {
+            Card(Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("🔐 خزنتي", style = MaterialTheme.typography.headlineSmall)
+                        Text("${list.size} ملف · ${list.sumOf { it.length() } / 1_048_576} م.ب")
+                    }
+                    TextButton({ mode = null }) { Text("قفل الآن") }
+                }
+            }
             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), placeholder = { Text("بحث") }, singleLine = true)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf("" to "الكل", "image" to "صور", "video" to "فيديو", "other" to "ملفات").forEach { (k, t) ->
@@ -180,7 +192,10 @@ class MainActivity : FragmentActivity() {
                 }
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (selected.isEmpty()) Button({ picking = true; add.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth(), !busy) { Text("＋ إخفاء ملفات") }
+            if (selected.isEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button({ gallery = true }, Modifier.weight(1f), !busy) { Text("🖼️ إخفاء من المعرض") }
+                OutlinedButton({ picking = true; add.launch(arrayOf("*/*")) }, enabled = !busy) { Text("📄 ملفات") }
+            }
             else {
                 Row {
                     Button({ restore(false) }, enabled = !busy) { Text("استعادة للأصل (${selected.size})") }

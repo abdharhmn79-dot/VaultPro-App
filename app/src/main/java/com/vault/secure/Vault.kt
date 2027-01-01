@@ -1,7 +1,8 @@
 package com.vault.secure
 
 import android.content.ContentUris
-import android.content.ContentValues
+import android.media.MediaScannerConnection
+import android.os.Environment
 import android.content.Context
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
@@ -69,7 +70,8 @@ object Vault {
     fun add(c: Context, uri: Uri): Boolean {
         val cr = c.contentResolver
         val name = cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "file"
+            ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: uri.lastPathSegment ?: "file"
+        val source = realPath(c, uri, name)?.let { File(it) }
         val out = File(dir(c), "${System.currentTimeMillis()}_${name.replace('/', '_').takeLast(80)}")
         val tmp = File(out.path + ".tmp")
         try {
@@ -85,15 +87,23 @@ object Vault {
             check(read(c, tmp).use { it.hash() }.contentEquals(original))
             check(tmp.renameTo(out))
             runCatching { saveThumb(c, uri, out) }
-            origin(c, uri)?.let { c.getSharedPreferences("origin", 0).edit().putString(out.name, it).apply() }
+
         } finally { tmp.delete() }
+        // احذف الأصل فقط إذا طابق محتواه النسخة المشفرة
+        if (source != null && runCatching { source.inputStream().use { it.hash() }.contentEquals(read(c, out).use { it.hash() }) }.getOrDefault(false)) {
+            c.getSharedPreferences("origin", 0).edit().putString(out.name, source.parent)
+                .putLong("t_" + out.name, source.lastModified()).apply()
+            if (source.delete()) { scan(c, source); return true }
+        }
         return runCatching { DocumentsContract.deleteDocument(cr, uri) }.getOrDefault(false)
     }
+
+    private fun scan(c: Context, f: File) = MediaScannerConnection.scanFile(c, arrayOf(f.path), null, null)
 
     private fun thumbFile(c: Context, f: File) = File(c.filesDir, "thumbs/${f.name}")
 
     private fun saveThumb(c: Context, uri: Uri, f: File) {
-        val type = c.contentResolver.getType(uri) ?: return
+        val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: return
         val bmp = if (type.startsWith("image")) ImageDecoder.decodeBitmap(ImageDecoder.createSource(c.contentResolver, uri)) { d, i, _ ->
             d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             d.setTargetSampleSize(maxOf(1, minOf(i.size.width, i.size.height) / 300))
@@ -123,40 +133,48 @@ object Vault {
         ContentUris.withAppendedId(base, id.toLong())
     }.getOrNull()
 
-    /** مجلد الملف الأصلي، مثل DCIM/Camera/ */
-    private fun origin(c: Context, uri: Uri): String? = runCatching {
-        if (uri.authority == "com.android.externalstorage.documents") {
-            val id = DocumentsContract.getDocumentId(uri)
-            id.substringAfter(':').substringBeforeLast('/', "").takeIf { id.startsWith("primary:") && it.isNotEmpty() }?.plus("/")
-        } else c.contentResolver.query(mediaUri(uri) ?: uri, arrayOf(MediaStore.MediaColumns.RELATIVE_PATH), null, null, null)
-            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+    /** المسار الحقيقي للملف الأصلي (يحتاج صلاحية الوصول لكل الملفات) */
+    @Suppress("DEPRECATION")
+    private fun realPath(c: Context, uri: Uri, name: String): String? = runCatching {
+        fun query(u: Uri, column: String, where: String? = null, args: Array<String>? = null) =
+            c.contentResolver.query(u, arrayOf(column), where, args, null)
+                ?.use { if (it.count == 1 && it.moveToFirst()) it.getString(0) else null }
+        fun search() = query(uri, OpenableColumns.SIZE)?.let {
+            query(MediaStore.Files.getContentUri("external"), MediaStore.MediaColumns.DATA, "_display_name=? AND _size=?", arrayOf(name, it))
+        }
+        when {
+            uri.scheme == "file" -> uri.path
+            uri.authority == "com.android.externalstorage.documents" -> DocumentsContract.getDocumentId(uri)
+                .takeIf { it.startsWith("primary:") }
+                ?.let { File(Environment.getExternalStorageDirectory(), it.substringAfter(':')).path }
+            else -> mediaUri(uri)?.let { query(it, MediaStore.MediaColumns.DATA) } ?: search()
+        }
     }.getOrNull()
 
-    fun restore(c: Context, f: File, toDownloads: Boolean) {
-        val down = "Download/Vault/"
-        val saved = c.getSharedPreferences("origin", 0).getString(f.name, null)
-        val target = if (toDownloads || saved == null) down else saved
-        runCatching { write(c, f, target) }.getOrElse { write(c, f, down) }
-        delete(c, f) // لا نصل هنا إلا بعد نجاح الكتابة
+    /** يعيد true إذا عاد الملف إلى مجلده الأصلي، و false إذا وُضع في التنزيلات */
+    fun restore(c: Context, f: File, toDownloads: Boolean): Boolean {
+        val root = Environment.getExternalStorageDirectory()
+        val fallback = File(root, "Download/Vault")
+        val prefs = c.getSharedPreferences("origin", 0)
+        // النسخة السابقة حفظت مساراً نسبياً
+        val original = prefs.getString(f.name, null)?.let { if (it.startsWith("/")) File(it) else File(root, it) }
+        var back = !toDownloads && original != null
+        val target = if (!back) write(c, f, fallback) else runCatching { write(c, f, original!!) }
+            .getOrElse { back = false; write(c, f, fallback) }
+        prefs.getLong("t_" + f.name, 0).let { if (it > 0) target.setLastModified(it) }
+        scan(c, target)
+        delete(c, f)
+        return back
     }
 
-    private fun write(c: Context, f: File, path: String) {
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: "application/octet-stream"
-        val collection = when {
-            path.startsWith("Download/") -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
-            mime.startsWith("image") -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            mime.startsWith("video") -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-            else -> MediaStore.Files.getContentUri("external")
-        }
-        val cr = c.contentResolver
-        val uri = cr.insert(collection, ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, name(f)); put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, path); put(MediaStore.MediaColumns.IS_PENDING, 1)
-        })!!
-        try {
-            read(c, f).use { i -> cr.openOutputStream(uri)!!.use { i.copyTo(it) } }
-            cr.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
-        } catch (e: Exception) { cr.delete(uri, null, null); throw e }
+    private fun write(c: Context, f: File, dir: File): File {
+        dir.mkdirs()
+        var target = File(dir, name(f))
+        var n = 1
+        while (target.exists()) target = File(dir, "${n++}_${name(f)}")
+        try { read(c, f).use { i -> target.outputStream().use { i.copyTo(it) } } }
+        catch (e: Exception) { target.delete(); throw e }
+        return target
     }
 
     /** صورة المتسلل تُحفظ مشفرة في الخزنة الحقيقية دائماً */
